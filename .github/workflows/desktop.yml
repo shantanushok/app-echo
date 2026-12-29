@@ -1,0 +1,232 @@
+name: Desktop (Windows) Build & Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - ".github/CI_CD.md"
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - ".github/CI_CD.md"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish GitHub Release after build (requires manual approval)"
+        type: boolean
+        required: true
+        default: false
+      release_tag:
+        description: "Git tag for the desktop release (e.g. desktop-v0.1.0). Required if create_release is true."
+        type: string
+        required: false
+        default: ""
+      release_name:
+        description: "Optional GitHub Release title (defaults to 'Echo Desktop <release_tag>')"
+        type: string
+        required: false
+        default: ""
+      release_notes:
+        description: "Optional custom release notes (prepended above auto-generated changelog)"
+        type: string
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        type: boolean
+        required: false
+        default: false
+      build_name:
+        description: "Optional Flutter --build-name override (e.g. 0.1.0)"
+        type: string
+        required: false
+        default: ""
+      build_number:
+        description: "Optional Flutter --build-number override (e.g. 1)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  build:
+    name: Test & Build Windows App
+    runs-on: windows-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      release_name: ${{ steps.meta.outputs.release_name }}
+    steps:
+      - name: Validate release inputs
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_NAME: ${{ inputs.release_name }}
+        run: |
+          $createRelease = ($env:EVENT_NAME -eq "workflow_dispatch") -and ($env:CREATE_RELEASE -eq "true")
+          $tag = "$($env:RELEASE_TAG)".Trim()
+          $name = "$($env:RELEASE_NAME)".Trim()
+          if ($createRelease) {
+            if ([string]::IsNullOrWhiteSpace($tag)) {
+              Write-Error "release_tag is required when create_release is true (e.g. desktop-v0.1.0)."
+              exit 1
+            }
+            if ($tag -notmatch '^[A-Za-z0-9._-]+$') {
+              Write-Error "release_tag '$tag' contains unsupported characters (allowed: letters, digits, ., _, -)."
+              exit 1
+            }
+            if ([string]::IsNullOrWhiteSpace($name)) {
+              $name = "Echo Desktop $tag"
+            }
+          }
+          "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.4"
+          channel: "stable"
+          cache: true
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Analyze Flutter code
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        run: flutter test
+
+      - name: Build Windows release
+        shell: pwsh
+        env:
+          INPUT_BUILD_NAME: ${{ inputs.build_name }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          $buildArgs = @("build", "windows", "--release")
+          $buildName = "$($env:INPUT_BUILD_NAME)".Trim()
+          $buildNumber = "$($env:INPUT_BUILD_NUMBER)".Trim()
+          if (-not [string]::IsNullOrWhiteSpace($buildName)) {
+            $buildArgs += @("--build-name", $buildName)
+          }
+          if (-not [string]::IsNullOrWhiteSpace($buildNumber)) {
+            $buildArgs += @("--build-number", $buildNumber)
+          }
+          flutter @buildArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows installer (.exe) & portable (.zip)
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          INPUT_BUILD_NAME: ${{ inputs.build_name }}
+        run: |
+          $releaseDir = (Resolve-Path "build/windows/x64/runner/Release").Path
+          if (-not (Test-Path "$releaseDir/echo.exe")) {
+            Write-Error "Expected Windows executable not found at $releaseDir/echo.exe"
+            exit 1
+          }
+
+          $distDir = Join-Path (Get-Location).Path "dist/desktop"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          $tag = "$($env:RELEASE_TAG)".Trim()
+          $suffix = if ($tag) { "-$tag" } else { "" }
+          $zipName = "echo-desktop-windows-x64$suffix.zip"
+          $setupBaseName = "echo-desktop-windows-x64-setup$suffix"
+
+          # Resolve app version for installer metadata (build_name override or pubspec.yaml)
+          $appVersion = "$($env:INPUT_BUILD_NAME)".Trim()
+          if ([string]::IsNullOrWhiteSpace($appVersion)) {
+            $pubspecLine = Get-Content "pubspec.yaml" | Where-Object { $_ -match '^version:\s*' } | Select-Object -First 1
+            if ($pubspecLine -match '^version:\s*([^+\s]+)') {
+              $appVersion = $Matches[1]
+            } else {
+              $appVersion = "0.1.0"
+            }
+          }
+
+          # Locate Inno Setup compiler (pre-installed on windows-latest; fallback to Chocolatey)
+          $iscc = (Get-Command "iscc.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) {
+              $iscc = $defaultIscc
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            Write-Error "Inno Setup compiler (ISCC.exe) not found."
+            exit 1
+          }
+
+          $issPath = (Resolve-Path "windows/installer/echo.iss").Path
+          & $iscc "/DMyAppVersion=$appVersion" "/DMySourceDir=$releaseDir" "/DMyOutputDir=$distDir" "/DMyOutputBaseFilename=$setupBaseName" $issPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupExe = Join-Path $distDir "$setupBaseName.exe"
+          if (-not (Test-Path $setupExe)) {
+            Write-Error "Expected installer not found at $setupExe"
+            exit 1
+          }
+
+          Compress-Archive -Path "$releaseDir/*" -DestinationPath (Join-Path $distDir $zipName) -Force
+
+          Get-ChildItem -Path $distDir -File | Where-Object { $_.Extension -in ".exe", ".zip" } | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Set-Content -Path (Join-Path $distDir "SHA256SUMS.txt") -Encoding utf8
+
+          Get-ChildItem -Path $distDir | Format-Table Name, Length
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: echo-desktop-windows
+          path: dist/desktop/*
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: Approve & Publish Desktop Release
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.create_release == true
+    runs-on: ubuntu-latest
+    environment: release-desktop
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: echo-desktop-windows
+          path: artifacts
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.release_tag }}
+          name: ${{ needs.build.outputs.release_name }}
+          body: ${{ inputs.release_notes }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          files: artifacts/*

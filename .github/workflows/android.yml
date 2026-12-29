@@ -1,0 +1,252 @@
+name: Android Build & Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - ".github/CI_CD.md"
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - ".github/CI_CD.md"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish GitHub Release after build (requires manual approval)"
+        type: boolean
+        required: true
+        default: false
+      release_tag:
+        description: "Git tag for the Android release (e.g. android-v0.1.0). Required if create_release is true."
+        type: string
+        required: false
+        default: ""
+      release_name:
+        description: "Optional GitHub Release title (defaults to 'Echo Android <release_tag>')"
+        type: string
+        required: false
+        default: ""
+      release_notes:
+        description: "Optional custom release notes (prepended above auto-generated changelog)"
+        type: string
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        type: boolean
+        required: false
+        default: false
+      artifact_type:
+        description: "Android packages to build"
+        type: choice
+        options:
+          - both
+          - apk
+          - aab
+        required: true
+        default: both
+      build_name:
+        description: "Optional Flutter --build-name override (e.g. 0.1.0)"
+        type: string
+        required: false
+        default: ""
+      build_number:
+        description: "Optional Flutter --build-number override (e.g. 1)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  build:
+    name: Test & Build Android App
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      release_name: ${{ steps.meta.outputs.release_name }}
+      signed_with_release_key: ${{ steps.signing.outputs.signed }}
+    steps:
+      - name: Validate release inputs
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_NAME: ${{ inputs.release_name }}
+        run: |
+          TAG="$(printf '%s' "$RELEASE_TAG" | xargs)"
+          NAME="$(printf '%s' "$RELEASE_NAME" | xargs)"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$CREATE_RELEASE" = "true" ]; then
+            if [ -z "$TAG" ]; then
+              echo "::error::release_tag is required when create_release is true (e.g. android-v0.1.0)."
+              exit 1
+            fi
+            if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+              echo "::error::release_tag '$TAG' contains unsupported characters (allowed: letters, digits, ., _, -)."
+              exit 1
+            fi
+            if [ -z "$NAME" ]; then
+              NAME="Echo Android $TAG"
+            fi
+          fi
+          {
+            echo "release_tag=$TAG"
+            echo "release_name=$NAME"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.4"
+          channel: "stable"
+          cache: true
+
+      - name: Accept Android SDK licenses
+        run: yes | flutter doctor --android-licenses >/dev/null || true
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Analyze Flutter code
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        run: flutter test
+
+      - name: Configure Android release signing (if secrets provided)
+        id: signing
+        if: github.event_name != 'pull_request'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            if [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is set, so ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD must also be set."
+              exit 1
+            fi
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/upload-keystore.jks
+            {
+              printf 'storeFile=upload-keystore.jks\n'
+              printf 'storePassword=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+              printf 'keyAlias=%s\n' "$ANDROID_KEY_ALIAS"
+              printf 'keyPassword=%s\n' "$ANDROID_KEY_PASSWORD"
+            } > android/key.properties
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore configured."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::ANDROID_KEYSTORE_BASE64 secret not set; building Android release with debug signing fallback."
+          fi
+
+      - name: Build Android APK
+        if: github.event_name != 'workflow_dispatch' || inputs.artifact_type == 'both' || inputs.artifact_type == 'apk'
+        env:
+          INPUT_BUILD_NAME: ${{ inputs.build_name }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          ARGS=("build" "apk" "--release")
+          BUILD_NAME="$(printf '%s' "$INPUT_BUILD_NAME" | xargs)"
+          BUILD_NUMBER="$(printf '%s' "$INPUT_BUILD_NUMBER" | xargs)"
+          if [ -n "$BUILD_NAME" ]; then
+            ARGS+=("--build-name" "$BUILD_NAME")
+          fi
+          if [ -n "$BUILD_NUMBER" ]; then
+            ARGS+=("--build-number" "$BUILD_NUMBER")
+          fi
+          flutter "${ARGS[@]}"
+
+      - name: Build Android App Bundle (AAB)
+        if: github.event_name != 'workflow_dispatch' || inputs.artifact_type == 'both' || inputs.artifact_type == 'aab'
+        env:
+          INPUT_BUILD_NAME: ${{ inputs.build_name }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          ARGS=("build" "appbundle" "--release")
+          BUILD_NAME="$(printf '%s' "$INPUT_BUILD_NAME" | xargs)"
+          BUILD_NUMBER="$(printf '%s' "$INPUT_BUILD_NUMBER" | xargs)"
+          if [ -n "$BUILD_NAME" ]; then
+            ARGS+=("--build-name" "$BUILD_NAME")
+          fi
+          if [ -n "$BUILD_NUMBER" ]; then
+            ARGS+=("--build-number" "$BUILD_NUMBER")
+          fi
+          flutter "${ARGS[@]}"
+
+      - name: Clean up signing files
+        if: always()
+        run: rm -f android/upload-keystore.jks android/key.properties
+
+      - name: Stage Android artifacts & checksums
+        env:
+          TAG: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          mkdir -p dist/android
+          SUFFIX="${TAG:+-$TAG}"
+
+          APK_SRC="build/app/outputs/flutter-apk/app-release.apk"
+          if [ -f "$APK_SRC" ]; then
+            cp "$APK_SRC" "dist/android/echo-android${SUFFIX}.apk"
+          fi
+
+          AAB_SRC="build/app/outputs/bundle/release/app-release.aab"
+          if [ -f "$AAB_SRC" ]; then
+            cp "$AAB_SRC" "dist/android/echo-android${SUFFIX}.aab"
+          fi
+
+          (cd dist/android && sha256sum echo-android* > SHA256SUMS.txt)
+          ls -lh dist/android
+
+      - name: Upload Android build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: echo-android
+          path: dist/android/*
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: Approve & Publish Android Release
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.create_release == true
+    runs-on: ubuntu-latest
+    environment: release-android
+    permissions:
+      contents: write
+    steps:
+      - name: Download Android build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: echo-android
+          path: artifacts
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build.outputs.release_tag }}
+          name: ${{ needs.build.outputs.release_name }}
+          body: ${{ inputs.release_notes }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          files: artifacts/*
